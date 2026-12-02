@@ -50,6 +50,16 @@ final class AudioEngine {
     /// Taps whose IO was stopped because the default left their Bluetooth output while they
     /// ran. The routing pass restarts them on the new output.
     private var tapsToResumeAfterRoute: Set<pid_t> = []
+    /// Since when a suspended tap whose app plays again has been kept stopped on a Bluetooth
+    /// output it is leaving (see `holdResumeOffBluetoothOutput`).
+    private var resumeHeldSince: [pid_t: Date] = [:]
+    /// How long a held tap waits for the engine to route a default change it has not routed yet.
+    private let resumeHoldForDefaultChange: TimeInterval = 2
+    /// How often held taps are looked at again. Overridable for testing.
+    private let heldResumeRecheckInterval: Duration
+    private var heldResumeRecheckTask: Task<Void, Never>?
+    /// Routing passes queued or running; a held tap waits while one may still move it.
+    private var queuedRoutingPasses = 0
 
     /// Runs a few IO cycles of silence on an output to see whether the device itself runs.
     private let probeOutputClock: (AudioDeviceID) async -> OutputClockResult
@@ -273,6 +283,7 @@ final class AudioEngine {
         isBluetoothOutput: ((AudioDeviceID) -> Bool)? = nil,
         probeOutputClock: ((AudioDeviceID) async -> OutputClockResult)? = nil,
         stallRecheckInterval: Duration = .seconds(30),
+        heldResumeRecheckInterval: Duration = .milliseconds(500),
         startMonitorsAutomatically: Bool = true
     ) {
         self.permission = permission
@@ -299,6 +310,7 @@ final class AudioEngine {
             ? { await OutputClockProbe.run(on: $0) }
             : { _ in .unavailable })
         self.stallRecheckInterval = stallRecheckInterval
+        self.heldResumeRecheckInterval = heldResumeRecheckInterval
 
         // If a custom deviceProvider is given, use it directly.
         // Otherwise create a real AudioDeviceMonitor (needed by DeviceVolumeMonitor and default tap factory).
@@ -782,6 +794,8 @@ final class AudioEngine {
         }
         healthMonitoringEnabled = false
         stopHealthMonitor()
+        heldResumeRecheckTask?.cancel()
+        heldResumeRecheckTask = nil
         processMonitor.stop()
         deviceMonitor.stop()
         for tap in taps.values {
@@ -1575,9 +1589,11 @@ final class AudioEngine {
     /// showed the reconnected device.
     private func enqueueRoutingPass(_ pass: @escaping @MainActor () async -> Void) {
         let previous = routingPassTail
-        routingPassTail = Task { @MainActor in
+        queuedRoutingPasses += 1
+        routingPassTail = Task { @MainActor [weak self] in
             await previous?.value
             await pass()
+            self?.queuedRoutingPasses -= 1
         }
     }
 
@@ -1641,14 +1657,93 @@ final class AudioEngine {
     /// Restarts a tap that `releaseBluetoothOutputs` stopped. An app that had already
     /// stopped playing keeps its tap suspended, like after the usual delay.
     private func resumeAfterRoute(_ pid: pid_t) {
-        guard tapsToResumeAfterRoute.remove(pid) != nil, let tap = taps[pid], tap.isSuspended else { return }
+        guard tapsToResumeAfterRoute.remove(pid) != nil, let tap = taps[pid], tap.isSuspended else {
+            resumeHeldSince.removeValue(forKey: pid)
+            return
+        }
         let appIsIdle = tapSilentSince[pid] != nil && !tap.app.processObjectIDs.contains(where: isProcessRunning)
-        guard !appIsIdle else { return }
+        guard !appIsIdle else {
+            resumeHeldSince.removeValue(forKey: pid)
+            return
+        }
+        guard !holdResumeOffBluetoothOutput(tap, pid: pid) else { return }
         do {
             try tap.resume()
         } catch {
             logger.error("Failed to resume \(tap.app.name) after leaving a Bluetooth output: \(error.localizedDescription, privacy: .public), recreating")
             scheduleTapRecreation(for: pid)
+        }
+    }
+
+    /// Keeps a suspended tap stopped while it sits on a Bluetooth output that is no longer
+    /// where its app plays, and queues it to restart once it has moved. Returns true when the
+    /// tap must stay stopped; the caller then leaves it alone.
+    ///
+    /// When the default leaves AirPods, apps that follow it restart their own output on the
+    /// new default (measured: Chrome 0.5 s after the change). The engine reads that as
+    /// playback and used to resume the app's suspended tap where it was, on the AirPods,
+    /// before the routing pass had moved it (that pass started 1.1 s after the change):
+    /// coreaudiod started IO on them for FineTune, and Smart Routing took them back from
+    /// the phone that had just taken them over.
+    ///
+    /// Two cases hold the tap:
+    /// - The routing already sends the app elsewhere. A routing pass moves the tap stopped
+    ///   and `resumeAfterRoute` restarts it there. If no pass is left to move it (the move
+    ///   failed), the tap is rebuilt on its route instead of restarted on the old output.
+    /// - The tap follows the default and the default is another output, but the engine has
+    ///   not routed the change yet. Held for at most `resumeHoldForDefaultChange`; if the
+    ///   routing never follows (the engine chose to stay), the tap restarts where it is.
+    private func holdResumeOffBluetoothOutput(_ tap: any ProcessTapControlling, pid: pid_t) -> Bool {
+        guard tap.currentDeviceUIDs.count == 1, let uid = tap.currentDeviceUID,
+              let device = deviceMonitor.device(for: uid), isBluetoothOutput(device.id) else {
+            resumeHeldSince.removeValue(forKey: pid)
+            return false
+        }
+        let routedElsewhere = appDeviceRouting[pid].map { $0 != uid } ?? false
+        let defaultElsewhere = followsDefault.contains(pid)
+            && deviceVolumeMonitor.defaultDeviceUID.map { $0 != uid } ?? false
+        guard routedElsewhere || defaultElsewhere else {
+            resumeHeldSince.removeValue(forKey: pid)
+            return false
+        }
+
+        let now = currentDate()
+        let heldSince = resumeHeldSince[pid] ?? now
+        if resumeHeldSince[pid] == nil {
+            resumeHeldSince[pid] = now
+            logger.notice("Holding the resume of \(tap.app.name) until it has left the Bluetooth output \(uid)")
+        }
+
+        if routedElsewhere, queuedRoutingPasses == 0 {
+            // Nothing will move it any more: build it on its route rather than start the old output.
+            tapsToResumeAfterRoute.remove(pid)
+            resumeHeldSince.removeValue(forKey: pid)
+            logger.notice("\(tap.app.name) did not leave the Bluetooth output, rebuilding its tap on its route")
+            scheduleTapRecreation(for: pid)
+            return true
+        }
+        if !routedElsewhere, now.timeIntervalSince(heldSince) >= resumeHoldForDefaultChange {
+            // The default change was not routed; the app stays on this output.
+            resumeHeldSince.removeValue(forKey: pid)
+            return false
+        }
+
+        tapsToResumeAfterRoute.insert(pid)
+        scheduleHeldResumeRecheck()
+        return true
+    }
+
+    /// Looks at held taps again shortly, so a hold ends even when no app-list change or
+    /// routing pass comes along to end it.
+    private func scheduleHeldResumeRecheck() {
+        guard heldResumeRecheckTask == nil else { return }
+        heldResumeRecheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: self?.heldResumeRecheckInterval ?? .milliseconds(500))
+            guard let self, !Task.isCancelled else { return }
+            self.heldResumeRecheckTask = nil
+            for pid in self.tapsToResumeAfterRoute where self.resumeHeldSince[pid] != nil {
+                self.resumeAfterRoute(pid)
+            }
         }
     }
 
@@ -2317,6 +2412,8 @@ final class AudioEngine {
                 self.followsDefault.remove(pid)
                 self.appliedPIDs.remove(pid)  // Allow re-initialization if app resumes
                 self.tapSilentSince.removeValue(forKey: pid)
+                self.tapsToResumeAfterRoute.remove(pid)
+                self.resumeHeldSince.removeValue(forKey: pid)
                 self.pendingCleanup.removeValue(forKey: pid)
             }
         }
@@ -2350,6 +2447,10 @@ final class AudioEngine {
             if current.processObjectIDs.contains(where: isProcessRunning) {
                 tapSilentSince.removeValue(forKey: pid)
                 guard tap.isSuspended else { continue }
+                // An app that follows the default restarts its output when the default
+                // changes; that must not start the tap on the output it is leaving.
+                guard !holdResumeOffBluetoothOutput(tap, pid: pid) else { continue }
+                tapsToResumeAfterRoute.remove(pid)
                 do {
                     try tap.resume()
                 } catch {

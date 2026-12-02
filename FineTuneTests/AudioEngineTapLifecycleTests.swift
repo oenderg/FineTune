@@ -72,7 +72,8 @@ private func makeFixture(
     staleCleanupDebounce: Duration = .milliseconds(350),
     staleTapGracePeriod: Duration = .seconds(30),
     healthCheckInterval: Duration = .seconds(2),
-    stallRecheckInterval: Duration = .seconds(30)
+    stallRecheckInterval: Duration = .seconds(30),
+    heldResumeRecheckInterval: Duration = .milliseconds(10)
 ) -> Fixture {
     let settings = SettingsManager(directory: FileManager.default.temporaryDirectory
         .appendingPathComponent("FineTuneTests-\(UUID().uuidString)"))
@@ -116,6 +117,7 @@ private func makeFixture(
         isBluetoothOutput: { bluetooth.ids.contains($0) },
         probeOutputClock: { probe.probe($0) },
         stallRecheckInterval: stallRecheckInterval,
+        heldResumeRecheckInterval: heldResumeRecheckInterval,
         startMonitorsAutomatically: false
     )
     return Fixture(engine: engine, settings: settings, deviceMonitor: deviceMonitor, deviceVolume: deviceVolume,
@@ -547,6 +549,154 @@ struct AudioEngineTapLifecycleTests {
         await settle()
         #expect(tap.isSuspended)
         #expect(tap.resumeCount == 0)
+    }
+
+    // MARK: Playback starting while the default leaves a Bluetooth output
+
+    // When the default leaves AirPods, apps that follow it restart their own output on the
+    // new default, and that reads as playback. Seen 2026-12-03 with Chrome and Granola: the
+    // engine resumed their suspended taps on the AirPods 0.4 s after the change, before the
+    // routing pass had moved them, and Smart Routing took the AirPods back from the phone.
+
+    /// Moves macOS's default output, as `moveDefaultToSpeakers` does, to any fixture output.
+    private func moveDefault(_ fix: Fixture, to uid: String) {
+        let id = uid == fix.speakersUID ? AudioDeviceID(43) : AudioDeviceID(42)
+        fix.deviceVolume.defaultDeviceID = id
+        fix.deviceVolume.defaultDeviceUID = uid
+        fix.deviceVolume.onDefaultDeviceChanged?(uid)
+    }
+
+    /// A player whose tap was suspended on the TV, which stands in for AirPods.
+    private func suspendedOnBluetooth(_ fix: Fixture) throws -> (AudioApp, FakeTapController) {
+        fix.bluetooth.ids = [AudioDeviceID(42)]
+        let app = makePlayer()
+        let tap = try startPlaying(fix, app)
+        stayIdle(fix, app, for: 10)
+        #expect(tap.isSuspended)
+        return (app, tap)
+    }
+
+    @Test("A suspended tap whose app starts output during the change resumes only on the new default")
+    func playbackDuringChangeResumesOnNewDefault() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+
+        moveDefaultToSpeakers(fix)
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+        #expect(tap.isSuspended)
+        #expect(tap.resumeCount == 0)
+
+        #expect(await waitUntil { tap.currentDeviceUIDs == [fix.speakersUID] && !tap.isSuspended })
+        #expect(tap.suspendedAtSwitch == [true])
+        #expect(tap.resumedOn == [[fix.speakersUID]])
+    }
+
+    @Test("A held tap is not restarted on the Bluetooth output while its own move is still running")
+    func heldWhileItsMoveRuns() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+        tap.holdsSwitch = true
+
+        moveDefaultToSpeakers(fix)
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+        #expect(await waitUntil { tap.switchTargets.count == 1 })
+        // Rechecks (every 10 ms here) and app-list changes come while the move runs.
+        try await Task.sleep(for: .milliseconds(100))
+        fix.publish([app])
+        #expect(tap.isSuspended)
+        #expect(tap.currentDeviceUIDs == [fix.tvUID])
+        #expect(tap.resumeCount == 0)
+
+        tap.holdsSwitch = false
+        #expect(await waitUntil { tap.currentDeviceUIDs == [fix.speakersUID] && !tap.isSuspended })
+        #expect(tap.resumedOn == [[fix.speakersUID]])
+    }
+
+    @Test("Output that starts before the engine has seen the default change waits for the move")
+    func heldUntilDefaultChangeIsRouted() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+
+        // macOS has moved the default, but its change notification has not been handled.
+        fix.deviceVolume.defaultDeviceID = AudioDeviceID(43)
+        fix.deviceVolume.defaultDeviceUID = fix.speakersUID
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+        await settle()
+        #expect(tap.isSuspended)
+        #expect(tap.resumeCount == 0)
+
+        fix.deviceVolume.onDefaultDeviceChanged?(fix.speakersUID)
+
+        #expect(await waitUntil { tap.currentDeviceUIDs == [fix.speakersUID] && !tap.isSuspended })
+        #expect(tap.resumedOn == [[fix.speakersUID]])
+    }
+
+    @Test("If the engine never routes the default change, the held tap resumes where it is after 2 s")
+    func heldTapResumesInPlaceWhenDefaultChangeIsNotRouted() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+        fix.deviceVolume.defaultDeviceID = AudioDeviceID(43)
+        fix.deviceVolume.defaultDeviceUID = fix.speakersUID
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+        await settle()
+        #expect(tap.isSuspended)
+
+        fix.clock.advance(2)
+
+        #expect(await waitUntil { !tap.isSuspended })
+        #expect(tap.resumedOn == [[fix.tvUID]])
+        #expect(tap.switchTargets.isEmpty)
+    }
+
+    @Test("When the default returns to the Bluetooth output before the move, the tap resumes there")
+    func heldTapResumesWhenDefaultReturns() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+
+        moveDefaultToSpeakers(fix)
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+        moveDefault(fix, to: fix.tvUID)
+
+        #expect(await waitUntil { !tap.isSuspended })
+        #expect(tap.resumedOn == [[fix.tvUID]])
+        #expect(tap.switchTargets.isEmpty)
+    }
+
+    @Test("A held tap whose move fails is rebuilt on the new default, never resumed on the Bluetooth output")
+    func heldTapWhoseMoveFailsIsRebuilt() async throws {
+        let fix = makeFixture()
+        let (app, tap) = try suspendedOnBluetooth(fix)
+        tap.switchError = FakeTapError()
+
+        moveDefaultToSpeakers(fix)
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+
+        #expect(await waitUntil { fix.taps.created.count == 2 })
+        let rebuilt = try #require(fix.taps.last)
+        #expect(rebuilt.currentDeviceUIDs == [fix.speakersUID])
+        #expect(tap.resumeCount == 0)
+        #expect(await waitUntil { tap.isInvalidated })
+    }
+
+    @Test("A suspended tap on a wired output still resumes at once when its app plays during a change")
+    func wiredOutputResumesAtOnce() throws {
+        let fix = makeFixture()
+        let app = makePlayer()
+        let tap = try startPlaying(fix, app)
+        stayIdle(fix, app, for: 10)
+
+        moveDefaultToSpeakers(fix)
+        fix.running.ids.insert(mainProcess)
+        fix.publish([app])
+
+        #expect(tap.resumeCount == 1)
+        #expect(tap.resumedOn == [[fix.tvUID]])
     }
 
     @Test("A saved app volume and the TV volume both apply when playback starts")
